@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GPT ThinkOn
 // @description  打开 ChatGPT 后自动开启思考模式
-// @version      1.0.0
+// @version      1.1.0
 // @icon         https://raw.githubusercontent.com/MiPoNianYou/UserScripts/main/assets/icon/gpt-thinkon-icon.svg
 // @homepageURL  https://github.com/MiPoNianYou/UserScripts/tree/main/GPT-ThinkOn
 // @supportURL   https://github.com/MiPoNianYou/UserScripts/issues
@@ -26,19 +26,16 @@
     "think",
     "thinking",
   ]);
-  let finished = false;
+  const composerInput =
+    '#prompt-textarea, textarea, [contenteditable="true"][role="textbox"]';
+  let status = "waiting";
   let frame = 0;
   let previous = null;
+  let previousComposers = new Set();
 
-  function isThinkingButton(button) {
-    const name = (button.getAttribute("aria-label") || button.textContent)
-      .trim()
-      .toLowerCase();
-    if (!names.has(name)) return false;
-    const composerInput =
-      '#prompt-textarea, textarea, [contenteditable="true"][role="textbox"]';
+  function findComposer(element) {
     for (
-      let parent = button.parentElement;
+      let parent = element.parentElement;
       parent;
       parent = parent.parentElement
     ) {
@@ -49,9 +46,16 @@
           )) &&
         parent.querySelector(composerInput)
       )
-        return true;
+        return parent;
     }
-    return false;
+    return null;
+  }
+
+  function isThinkingButton(button) {
+    const name = (button.getAttribute("aria-label") || button.textContent)
+      .trim()
+      .toLowerCase();
+    return names.has(name) && !!findComposer(button);
   }
 
   function findCandidate() {
@@ -60,48 +64,74 @@
     ].filter(
       (button) =>
         isThinkingButton(button) &&
+        (!previousComposers.size ||
+          !previousComposers.has(findComposer(button))) &&
         button.getClientRects().length > 0 &&
         getComputedStyle(button).visibility === "visible" &&
         !button.closest("[inert]"),
     );
     if (buttons.length !== 1) return null;
     const button = buttons[0];
+    const composer = findComposer(button);
     const state = button.getAttribute("aria-pressed");
     if (
       button.matches(":disabled") ||
       button.getAttribute("aria-disabled") === "true"
     )
       return null;
-    return state === "true" || state === "false" ? { button, state } : null;
+    return state === "true" || state === "false"
+      ? { button, state, composer }
+      : null;
   }
 
-  function finish() {
-    finished = true;
+  function finish(nextStatus = "complete") {
+    status = nextStatus;
+    previous = null;
+    if (nextStatus === "complete" || nextStatus === "manual")
+      previousComposers.clear();
     observer.disconnect();
     cancelAnimationFrame(frame);
-    for (const type of ["pointerdown", "click", "keydown"]) {
-      document.removeEventListener(type, onUserAction, true);
-    }
+    frame = 0;
   }
 
   function onUserAction(event) {
     if (
       !event.isTrusted ||
+      status === "manual" ||
       (event.type === "keydown" && !["Enter", " "].includes(event.key))
     )
       return;
     const button =
       event.target instanceof Element ? event.target.closest("button") : null;
-    if (button && isThinkingButton(button)) finish();
+    if (button && isThinkingButton(button)) {
+      finish("manual");
+    }
+  }
+
+  function onNewChat(event) {
+    if (!event.isTrusted || status === "manual") return;
+    const button =
+      event.target instanceof Element ? event.target.closest("button") : null;
+    if (button?.getAttribute("aria-label") !== "新聊天") return;
+    previousComposers = new Set(
+      [...document.querySelectorAll(composerInput)]
+        .map(findComposer)
+        .filter(Boolean),
+    );
+    finish("awaiting_navigation");
   }
 
   function check() {
     frame = 0;
-    if (finished) return;
+    if (!["waiting", "awaiting_composer"].includes(status)) return;
     const candidate = findCandidate();
     if (!candidate) {
-      previous = null;
+      if (status !== "awaiting_composer") previous = null;
       return;
+    }
+    if (status === "awaiting_composer") {
+      if (previousComposers.has(candidate.composer)) return;
+      status = "waiting";
     }
     if (
       previous?.button !== candidate.button ||
@@ -111,20 +141,16 @@
       schedule();
       return;
     }
-    // Consume the opportunity before clicking, even if the page ignores the click.
     finish();
     if (candidate.state === "false") candidate.button.click();
   }
 
   function schedule() {
-    if (!finished && !frame) frame = requestAnimationFrame(check);
+    if (!frame) frame = requestAnimationFrame(check);
   }
 
   const observer = new MutationObserver(schedule);
-  for (const type of ["pointerdown", "click", "keydown"]) {
-    document.addEventListener(type, onUserAction, true);
-  }
-  observer.observe(document, {
+  const observerOptions = {
     subtree: true,
     childList: true,
     characterData: true,
@@ -140,6 +166,27 @@
       "inert",
       "id",
     ],
+  };
+  document.addEventListener("click", onNewChat, true);
+  for (const type of ["pointerdown", "click", "keydown"]) {
+    document.addEventListener(type, onUserAction, true);
+  }
+  navigation.addEventListener("currententrychange", () => {
+    if (window.location.pathname !== "/") {
+      if (
+        ["waiting", "awaiting_navigation", "awaiting_composer"].includes(
+          status,
+        )
+      )
+        finish("complete");
+      return;
+    }
+    if (status === "awaiting_navigation") {
+      status = "awaiting_composer";
+      observer.observe(document, observerOptions);
+      schedule();
+    }
   });
+  observer.observe(document, observerOptions);
   schedule();
 })();
